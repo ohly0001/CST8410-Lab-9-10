@@ -11,15 +11,18 @@ import android.os.VibrationEffect
 import android.os.VibratorManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
 import androidx.annotation.RequiresPermission
-import androidx.camera.core.*
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -28,12 +31,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import coil3.compose.AsyncImage
+import coil.compose.AsyncImage
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import java.util.*
 
-@RequiresApi(Build.VERSION_CODES.S)
 class MainActivity : ComponentActivity() {
 
     private lateinit var bluetoothManager: BluetoothManager
@@ -86,9 +88,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                            FSMState.Connected, FSMState.Connecting -> {
-                                resetUIState()
-                            }
+                            FSMState.Connected, FSMState.Connecting -> resetUIState()
                         }
                     }) { Text(buttonText) }
 
@@ -97,7 +97,7 @@ class MainActivity : ComponentActivity() {
                     Button(onClick = {
                         when (fsmState) {
                             FSMState.Start -> showCamera = true
-                            FSMState.Connecting -> qrUUID = serviceUUID.toString()
+                            FSMState.Connecting -> qrUUID = serviceUUID?.toString().orEmpty()
                             FSMState.Connected -> resetUIState()
                         }
                     }) { Text(clientButtonText) }
@@ -152,6 +152,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @OptIn(ExperimentalGetImage::class)
     @Composable
     fun CameraPreview(onUUIDDetected: (UUID) -> Unit) {
         val context = LocalContext.current
@@ -173,10 +174,8 @@ class MainActivity : ComponentActivity() {
                                     scanner.process(image)
                                         .addOnSuccessListener { barcodes ->
                                             for (barcode in barcodes) {
-                                                barcode.rawValue?.let { text ->
-                                                    try {
-                                                        onUUIDDetected(UUID.fromString(text))
-                                                    } catch (_: Exception) {}
+                                                barcode.rawValue?.takeIf { it.isNotBlank() }?.let { text ->
+                                                    try { onUUIDDetected(UUID.fromString(text)) } catch (_: Exception) {}
                                                 }
                                             }
                                         }
@@ -190,71 +189,104 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     private fun startServer(context: Context, onStarted: (UUID) -> Unit) {
-        serviceUUID = UUID.randomUUID()
+        val uuid = UUID.randomUUID()
+        serviceUUID = uuid
+
         val incomingChar = BluetoothGattCharacteristic(
             incomingUUID,
             BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_READ,
             BluetoothGattCharacteristic.PERMISSION_WRITE or BluetoothGattCharacteristic.PERMISSION_READ
         )
+
         val outgoingChar = BluetoothGattCharacteristic(
             outgoingUUID,
             BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
             BluetoothGattCharacteristic.PERMISSION_READ
         )
-        val gattService = BluetoothGattService(serviceUUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-        gattService.addCharacteristic(incomingChar)
-        gattService.addCharacteristic(outgoingChar)
+
+        val gattService = BluetoothGattService(uuid, BluetoothGattService.SERVICE_TYPE_PRIMARY).apply {
+            addCharacteristic(incomingChar)
+            addCharacteristic(outgoingChar)
+        }
+
         gattServer = bluetoothManager.openGattServer(context, object : BluetoothGattServerCallback() {
             override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) connectedDevice = device
-                else if (newState == BluetoothProfile.STATE_DISCONNECTED) runOnUiThread { logMessages.add("Connection terminated") }
+                else if (newState == BluetoothProfile.STATE_DISCONNECTED) runOnUiThread {
+                    logMessages.add("Connection terminated")
+                }
             }
 
-            override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray) {
+            override fun onCharacteristicWriteRequest(
+                device: BluetoothDevice,
+                requestId: Int,
+                characteristic: BluetoothGattCharacteristic,
+                preparedWrite: Boolean,
+                responseNeeded: Boolean,
+                offset: Int,
+                value: ByteArray
+            ) {
                 if (characteristic.uuid == incomingUUID) {
                     val msg = value.toString(Charsets.UTF_8)
                     runOnUiThread { logMessages.add("Client sent: $msg") }
-                    gattServer?.notifyCharacteristicChanged(device, gattServer!!.getService(serviceUUID)!!.getCharacteristic(outgoingUUID), false)
+                    gattServer?.getService(uuid)?.getCharacteristic(outgoingUUID)?.let { outChar ->
+                        gattServer?.notifyCharacteristicChanged(device, outChar, false)
+                    }
                 }
             }
         })
+
         gattServer?.addService(gattService)
-        startAdvertising()
-        onStarted(serviceUUID!!)
+        startAdvertising(uuid)
+        onStarted(uuid)
     }
 
-    private fun startAdvertising() {
+    private fun startAdvertising(uuid: UUID) {
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setConnectable(true)
             .setTimeout(0)
             .build()
+
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(true)
-            .addServiceUuid(ParcelUuid(serviceUUID))
+            .addServiceUuid(ParcelUuid(uuid))
             .build()
+
         bluetoothLeAdvertiser?.startAdvertising(settings, data, object : AdvertiseCallback() {})
     }
 
-    private fun stopAdvertising() { bluetoothLeAdvertiser?.stopAdvertising(object : AdvertiseCallback() {}) }
+    @RequiresPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
+    private fun stopAdvertising() {
+        bluetoothLeAdvertiser?.stopAdvertising(object : AdvertiseCallback() {})
+    }
 
     private fun sendMessageToPeer(msg: String) {
+        val uuid = serviceUUID ?: return
+
         connectedDevice?.let { device ->
-            val characteristic = gattServer?.getService(serviceUUID)?.getCharacteristic(outgoingUUID)
-            characteristic?.value = msg.toByteArray()
-            gattServer?.notifyCharacteristicChanged(device, characteristic, false)
+            gattServer?.getService(uuid)?.getCharacteristic(outgoingUUID)?.let { characteristic ->
+                characteristic.value = msg.toByteArray()
+                gattServer?.notifyCharacteristicChanged(device, characteristic, false)
+            }
         }
+
         gattClient?.let { client ->
-            val characteristic = client.getService(serviceUUID)?.getCharacteristic(incomingUUID)
-            characteristic?.value = msg.toByteArray()
-            client.writeCharacteristic(characteristic)
+            client.getService(uuid)?.getCharacteristic(incomingUUID)?.let { characteristic ->
+                characteristic.value = msg.toByteArray()
+                client.writeCharacteristic(characteristic)
+            }
         }
     }
 
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     private fun connectToServer(context: Context, uuid: UUID, onConnected: (String) -> Unit) {
         val device = bluetoothAdapter?.bondedDevices?.firstOrNull { it.name == "YourServerName" } ?: return
+
         gattClient = device.connectGatt(context, false, object : BluetoothGattCallback() {
+            @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     gatt.discoverServices()
@@ -263,8 +295,9 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                val outgoing = gatt.getService(uuid)?.getCharacteristic(outgoingUUID)
-                gatt.setCharacteristicNotification(outgoing, true)
+                gatt.getService(uuid)?.getCharacteristic(outgoingUUID)?.let { outgoing ->
+                    gatt.setCharacteristicNotification(outgoing, true)
+                }
             }
 
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
@@ -273,6 +306,7 @@ class MainActivity : ComponentActivity() {
         })
     }
 
+    @RequiresPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
     private fun resetUIState() {
         stopServer()
         logMessages.clear()
@@ -281,6 +315,7 @@ class MainActivity : ComponentActivity() {
         gattClient = null
     }
 
+    @RequiresPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
     private fun stopServer() {
         stopAdvertising()
         gattServer?.close()
@@ -288,6 +323,7 @@ class MainActivity : ComponentActivity() {
         disconnectClient()
     }
 
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     private fun disconnectClient() {
         gattClient?.disconnect()
         gattClient?.close()
