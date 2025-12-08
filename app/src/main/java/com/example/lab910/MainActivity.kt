@@ -1,56 +1,30 @@
 package com.example.lab910
 
 import android.Manifest
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
-import android.bluetooth.BluetoothGattCharacteristic
-import android.bluetooth.BluetoothGattServer
-import android.bluetooth.BluetoothGattServerCallback
-import android.bluetooth.BluetoothGattService
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
-import android.bluetooth.le.AdvertiseCallback
-import android.bluetooth.le.AdvertiseData
-import android.bluetooth.le.AdvertiseSettings
-import android.bluetooth.le.BluetoothLeAdvertiser
+import android.bluetooth.*
+import android.bluetooth.le.*
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.ParcelUuid
 import android.os.VibrationEffect
+import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresPermission
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExperimentalGetImage
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.Preview
+import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.BottomAppBar
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -62,347 +36,530 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import java.util.UUID
 
+private lateinit var permissionLauncher: ActivityResultLauncher<Array<String>>
+private val havePermissions = mutableStateOf(false)
+
 class MainActivity : ComponentActivity() {
 
+    // Bluetooth
     private lateinit var bluetoothManager: BluetoothManager
     private var bluetoothAdapter: BluetoothAdapter? = null
-    private var bluetoothLeAdvertiser: BluetoothLeAdvertiser? = null
-    private var gattServer: BluetoothGattServer? = null
-    private var connectedDevice: BluetoothDevice? = null
-    private var gattClient: BluetoothGatt? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var scanner: BluetoothLeScanner? = null
 
+    // GATT
+    private var gattServer: BluetoothGattServer? = null
+    private var gattClient: BluetoothGatt? = null
+    private var connectedDevice: BluetoothDevice? = null
+
+    // UUIDs
     private var serviceUUID: UUID? = null
     private val incomingUUID = UUID.fromString("0000180A-0000-1000-8000-00805F9B34FB")
     private val outgoingUUID = UUID.fromString("0000180B-0000-1000-8000-00805F9B34FB")
 
-    private val scanner by lazy { BarcodeScanning.getClient() }
-    private val logMessages = mutableStateListOf<String>()
+    private val messages = mutableStateListOf<String>()
+    private val qrScanner by lazy { BarcodeScanning.getClient() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Initialize Bluetooth manager & adapters (safe)
         bluetoothManager = getSystemService(BluetoothManager::class.java)
+            ?: throw IllegalStateException("BluetoothManager not available")
         bluetoothAdapter = bluetoothManager.adapter
-        bluetoothLeAdvertiser = bluetoothAdapter?.bluetoothLeAdvertiser
+        advertiser = bluetoothAdapter?.bluetoothLeAdvertiser
+        scanner = bluetoothAdapter?.bluetoothLeScanner
 
-        setContent { LabApp() }
+        // Initialize permission launcher BEFORE any call to launch
+        permissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { perms ->
+            val ok = perms.all { it.value }
+            havePermissions.value = ok
+            runOnUiThread {
+                if (!ok) {
+                    messages.add("Required permissions were not granted.")
+                } else {
+                    messages.add("Permissions granted.")
+                }
+            }
+        }
+
+        setContent { AppUI() }
     }
 
+    // — UI —
     @Composable
-    fun LabApp() {
-        val context = LocalContext.current
-        var fsmState by remember { mutableStateOf(FSMState.Start) }
-        var serverButtonText by remember { mutableStateOf("Start Server") }
-        var clientButtonText by remember { mutableStateOf("Start Client") }
-        var qrUUID by remember { mutableStateOf("") }
-        var inputMessage by remember { mutableStateOf("") }
+    fun AppUI() {
+        val requiredPermissions =
+            arrayOf(
+                Manifest.permission.CAMERA, // <-- added CAMERA permission
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.VIBRATE,
+                Manifest.permission.INTERNET,
+                Manifest.permission.BLUETOOTH,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+
+        val allPermissionsGranted = requiredPermissions.all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+
+        // request perms if not granted
+        if (allPermissionsGranted) {
+            havePermissions.value = true
+            Log.d("Activity", "All required permissions are already granted.")
+        } else {
+            // safe to call launcher now (was uninitialized before)
+            permissionLauncher.launch(requiredPermissions)
+        }
+
+        val ctx = LocalContext.current
+
+        var fsm by remember { mutableStateOf(FSM.Start) }
+        var serverButton by remember { mutableStateOf("Start Server") }
+        var clientButton by remember { mutableStateOf("Start Client") }
+        var qrToShow by remember { mutableStateOf("") }
         var showCamera by remember { mutableStateOf(false) }
+        var msg by remember { mutableStateOf("") }
 
         Scaffold(
             bottomBar = {
                 BottomAppBar {
-                    // Server Button
                     Button(onClick = {
-                        when (fsmState) {
-                            FSMState.Start -> {
-                                if (serverButtonText == "Start Server") {
-                                    startServer(context) { uuid ->
-                                        serviceUUID = uuid
-                                        qrUUID = uuid.toString()
-                                        logMessages.add("Server started: $uuid")
-                                        serverButtonText = "Stop Server"
-                                        clientButtonText = "Show QR"
-                                        fsmState = FSMState.Connecting
+                        when (fsm) {
+                            FSM.Start -> {
+                                startServer(ctx)
+                                serverButton = "Stop Server"
+                                clientButton = "Show QR"
+                                qrToShow = serviceUUID?.toString() ?: ""
+                                messages.add("Server started with UUID: $qrToShow")
+                                fsm = FSM.Connecting
+                            }
+                            FSM.Connecting, FSM.Connected -> {
+                                stopAll()
+                                serverButton = "Start Server"
+                                clientButton = "Start Client"
+                                qrToShow = ""
+                                fsm = FSM.Start
+                            }
+                        }
+                    }) { Text(serverButton) }
+
+                    Spacer(Modifier.width(12.dp))
+
+                    Button(onClick = {
+                        when (fsm) {
+                            FSM.Start -> {
+                                // Only show camera if we have permission
+                                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA)
+                                    == PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    showCamera = true
+                                } else {
+                                    permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                                }
+                            }
+                            FSM.Connecting -> {
+                                if (clientButton == "Show QR") {
+                                    // Just display server QR
+                                } else {
+                                    if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA)
+                                        == PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        showCamera = true
+                                    } else {
+                                        permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
                                     }
                                 }
                             }
-                            FSMState.Connected, FSMState.Connecting -> {
-                                resetUIState()
-                                serverButtonText = "Start Server"
-                                clientButtonText = "Start Client"
-                                fsmState = FSMState.Start
-                            }
-                        }
-                    }) { Text(serverButtonText) }
-
-                    Spacer(modifier = Modifier.width(16.dp))
-
-                    // Client Button
-                    Button(onClick = {
-                        when (fsmState) {
-                            FSMState.Start -> showCamera = true
-                            FSMState.Connecting -> {
-                                if (clientButtonText == "Show QR") {
-                                    qrUUID = serviceUUID?.toString().orEmpty()
-                                } else {
-                                    showCamera = true
-                                }
-                            }
-                            FSMState.Connected -> {
+                            FSM.Connected -> {
                                 disconnectClient()
-                                resetUIState()
-                                serverButtonText = "Start Server"
-                                clientButtonText = "Start Client"
-                                fsmState = FSMState.Start
+                                messages.add("Disconnected.")
+                                fsm = FSM.Start
+                                serverButton = "Start Server"
+                                clientButton = "Start Client"
                             }
                         }
-                    }) { Text(clientButtonText) }
+                    }) { Text(clientButton) }
                 }
             }
-        ) { padding ->
+        ) { pad ->
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .verticalScroll(rememberScrollState()),
+                Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("Welcome to Lab 9/10", style = MaterialTheme.typography.headlineMedium)
-                Spacer(modifier = Modifier.height(24.dp))
 
-                if (qrUUID.isNotEmpty() && clientButtonText == "Show QR") {
+                Text("Bluetooth Lab 9/10", style = MaterialTheme.typography.headlineMedium)
+
+                Spacer(Modifier.height(20.dp))
+
+                if (qrToShow.isNotEmpty() && clientButton == "Show QR") {
                     AsyncImage(
-                        model = "https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=$qrUUID",
-                        contentDescription = "Server QR Code",
-                        modifier = Modifier.size(200.dp)
+                        model = "https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=$qrToShow",
+                        contentDescription = "QR",
+                        modifier = Modifier.size(250.dp)
                     )
-                    Spacer(modifier = Modifier.height(16.dp))
                 }
 
-                if (fsmState == FSMState.Connected) {
+                if (fsm == FSM.Connected) {
                     OutlinedTextField(
-                        value = inputMessage,
-                        onValueChange = { inputMessage = it },
-                        label = { Text("Enter Message") },
+                        value = msg,
+                        onValueChange = { msg = it },
+                        label = { Text("Message") },
                         modifier = Modifier.fillMaxWidth(0.8f)
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(Modifier.height(8.dp))
                     Button(onClick = {
-                        sendMessageToPeer(inputMessage)
-                        logMessages.add("You sent: $inputMessage")
-                        inputMessage = ""
+                        sendMessage(msg)
+                        messages.add("You: $msg")
+                        msg = ""
                     }) { Text("Send") }
-                    Spacer(modifier = Modifier.height(16.dp))
                 }
 
-                logMessages.forEach { Text(it) }
+                Spacer(Modifier.height(16.dp))
 
-                if (showCamera) CameraPreview { uuid ->
-                    showCamera = false
-                    connectToServer(context, uuid) { deviceName ->
-                        logMessages.add("Connected to $deviceName")
-                        vibrateDevice()
-                        fsmState = FSMState.Connected
+                messages.forEach { Text(it) }
+
+                if (showCamera) {
+                    CameraPreview { scannedUUID ->
+                        showCamera = false
+                        runOnUiThread { messages.add("Scanning BLE for server with UUID = $scannedUUID") }
+                        scanForServerAndConnect(scannedUUID)
                     }
                 }
             }
         }
     }
 
+    // — CAMERA (QR SCAN) —
     @androidx.annotation.OptIn(ExperimentalGetImage::class)
     @OptIn(ExperimentalGetImage::class)
     @Composable
-    fun CameraPreview(onUUIDDetected: (UUID) -> Unit) {
-        val context = LocalContext.current
-        val cameraProviderFuture = remember { ProcessCameraProvider.getInstance(context) }
+    fun CameraPreview(onUUID: (UUID) -> Unit) {
+        val ctx = LocalContext.current
 
         AndroidView(
-            factory = { ctx ->
-                PreviewView(ctx).apply {
-                    val preview = Preview.Builder().build()
-                    cameraProviderFuture.get().bindToLifecycle(
-                        this@MainActivity,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
-                        ImageAnalysis.Builder().build().apply {
-                            setAnalyzer(ContextCompat.getMainExecutor(ctx)) { imageProxy ->
-                                val mediaImage = imageProxy.image
-                                if (mediaImage != null) {
-                                    val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-                                    scanner.process(image)
-                                        .addOnSuccessListener { barcodes ->
-                                            barcodes.forEach { barcode ->
-                                                barcode.rawValue?.takeIf { it.isNotBlank() }?.let { text ->
-                                                    try { onUUIDDetected(UUID.fromString(text)) } catch (_: Exception) {}
-                                                }
+            factory = { container ->
+                val view = PreviewView(container)
+
+                val preview = Preview.Builder().build()
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build().apply {
+                        setAnalyzer(ContextCompat.getMainExecutor(ctx)) { imgProxy ->
+                            // make sure we always close the proxy
+                            try {
+                                val media = imgProxy.image
+                                if (media == null) {
+                                    imgProxy.close()
+                                    return@setAnalyzer
+                                }
+                                val input = InputImage.fromMediaImage(media, imgProxy.imageInfo.rotationDegrees)
+
+                                qrScanner.process(input)
+                                    .addOnSuccessListener { codes ->
+                                        codes.firstOrNull()?.rawValue?.let {
+                                            try {
+                                                val uuid = UUID.fromString(it)
+                                                onUUID(uuid)
+                                            } catch (_: Exception) {
+                                                // ignore bad parse
                                             }
                                         }
-                                        .addOnCompleteListener { imageProxy.close() }
-                                } else imageProxy.close()
+                                    }
+                                    .addOnFailureListener { e ->
+                                        Log.w("Camera", "QR processing failed: ${e.message}")
+                                    }
+                                    .addOnCompleteListener {
+                                        // ALWAYS close proxy after ML Kit finishes
+                                        try {
+                                            imgProxy.close()
+                                        } catch (_: Exception) {}
+                                    }
+                            } catch (e: Exception) {
+                                Log.w("Camera", "Analyzer exception: ${e.message}")
+                                try { imgProxy.close() } catch (_: Exception) {}
                             }
                         }
-                    )
-                }
+                    }
+
+                // Bind camera in a safe way
+                val providerFuture = ProcessCameraProvider.getInstance(ctx)
+                providerFuture.addListener({
+                    try {
+                        val provider = providerFuture.get()
+                        provider.unbindAll()
+                        provider.bindToLifecycle(
+                            this@MainActivity,
+                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            preview,
+                            analysis
+                        )
+                        preview.setSurfaceProvider(view.surfaceProvider)
+                    } catch (e: Exception) {
+                        runOnUiThread { messages.add("Camera bind failed: ${e.message}") }
+                        Log.e("Camera", "bind", e)
+                    }
+                }, ContextCompat.getMainExecutor(ctx))
+
+                view
             }
         )
     }
 
+    // — SERVER —
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    private fun startServer(context: Context, onStarted: (UUID) -> Unit) {
-        val uuid = UUID.randomUUID()
-        serviceUUID = uuid
+    private fun startServer(ctx: Context) {
+        // check BLE support
+        if (bluetoothAdapter == null) {
+            messages.add("Bluetooth not supported on this device.")
+            return
+        }
 
-        val incomingChar = BluetoothGattCharacteristic(
+        serviceUUID = UUID.randomUUID()
+
+        val incoming = BluetoothGattCharacteristic(
             incomingUUID,
             BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_READ,
             BluetoothGattCharacteristic.PERMISSION_WRITE or BluetoothGattCharacteristic.PERMISSION_READ
         )
 
-        val outgoingChar = BluetoothGattCharacteristic(
+        val outgoing = BluetoothGattCharacteristic(
             outgoingUUID,
             BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
             BluetoothGattCharacteristic.PERMISSION_READ
         )
 
-        val gattService = BluetoothGattService(uuid, BluetoothGattService.SERVICE_TYPE_PRIMARY).apply {
-            addCharacteristic(incomingChar)
-            addCharacteristic(outgoingChar)
+        val service = BluetoothGattService(serviceUUID!!, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        service.addCharacteristic(incoming)
+        service.addCharacteristic(outgoing)
+
+        try {
+            gattServer = bluetoothManager.openGattServer(ctx, object : BluetoothGattServerCallback() {
+
+                override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+                    runOnUiThread {
+                        when (newState) {
+                            BluetoothProfile.STATE_CONNECTED -> {
+                                connectedDevice = device
+                                messages.add("Client connected: ${device.name ?: "Unknown"}")
+                                vibrate()
+                            }
+                            BluetoothProfile.STATE_DISCONNECTED -> {
+                                messages.add("Connection Terminated")
+                                stopAll()
+                            }
+                        }
+                    }
+                }
+
+                @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                override fun onCharacteristicWriteRequest(
+                    device: BluetoothDevice, requestId: Int,
+                    characteristic: BluetoothGattCharacteristic,
+                    preparedWrite: Boolean, responseNeeded: Boolean,
+                    offset: Int, value: ByteArray
+                ) {
+                    if (characteristic.uuid == incomingUUID) {
+                        val msg = value.toString(Charsets.UTF_8)
+                        runOnUiThread { messages.add("Client: $msg") }
+
+                        val out = gattServer?.getService(serviceUUID!!)?.getCharacteristic(outgoingUUID)
+                        out?.value = msg.toByteArray()
+                        gattServer?.notifyCharacteristicChanged(device, out, false)
+                    }
+                }
+            })
+
+            gattServer?.addService(service)
+            startAdvertising(serviceUUID!!)
+        } catch (e: Exception) {
+            runOnUiThread { messages.add("Failed to start server: ${e.message}") }
+            Log.e("BLE", "startServer", e)
         }
-
-        gattServer = bluetoothManager.openGattServer(context, object : BluetoothGattServerCallback() {
-            override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-                runOnUiThread {
-                    when (newState) {
-                        BluetoothProfile.STATE_CONNECTED -> {
-                            connectedDevice = device
-                            logMessages.add("Connected to ${device.name ?: "Unknown"} with UUID $uuid")
-                            stopAdvertising()
-                            vibrateDevice()
-                        }
-                        BluetoothProfile.STATE_DISCONNECTED -> {
-                            logMessages.add("Connection Terminated")
-                            resetUIState()
-                        }
-                    }
-                }
-            }
-
-            override fun onCharacteristicWriteRequest(
-                device: BluetoothDevice,
-                requestId: Int,
-                characteristic: BluetoothGattCharacteristic,
-                preparedWrite: Boolean,
-                responseNeeded: Boolean,
-                offset: Int,
-                value: ByteArray
-            ) {
-                if (characteristic.uuid == incomingUUID) {
-                    val msg = value.toString(Charsets.UTF_8)
-                    runOnUiThread { logMessages.add("Client sent: $msg") }
-                    // Echo to outgoing characteristic
-                    gattServer?.getService(uuid)?.getCharacteristic(outgoingUUID)?.let { outChar ->
-                        outChar.value = msg.toByteArray()
-                        gattServer?.notifyCharacteristicChanged(device, outChar, false)
-                    }
-                }
-            }
-        })
-
-        gattServer?.addService(gattService)
-        startAdvertising(uuid)
-        onStarted(uuid)
     }
 
     private fun startAdvertising(uuid: UUID) {
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setConnectable(true)
-            .setTimeout(0)
-            .build()
+        if (advertiser == null) {
+            messages.add("Device does not support BLE advertising.")
+            return
+        }
 
-        val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
-            .addServiceUuid(ParcelUuid(uuid))
-            .build()
+        try {
+            val settings = AdvertiseSettings.Builder()
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setConnectable(true)
+                .build()
 
-        bluetoothLeAdvertiser?.startAdvertising(settings, data, object : AdvertiseCallback() {})
+            val data = AdvertiseData.Builder()
+                .setIncludeDeviceName(true)
+                .addServiceUuid(ParcelUuid(uuid))
+                .build()
+
+            advertiser?.startAdvertising(settings, data, advertiseCallback)
+        } catch (e: Exception) {
+            runOnUiThread { messages.add("Advertising start failed: ${e.message}") }
+            Log.e("BLE", "startAdvertising", e)
+        }
     }
+
+    private val advertiseCallback = object : AdvertiseCallback() {}
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
     private fun stopAdvertising() {
-        bluetoothLeAdvertiser?.stopAdvertising(object : AdvertiseCallback() {})
-    }
-
-    private fun sendMessageToPeer(msg: String) {
-        val uuid = serviceUUID ?: return
-
-        connectedDevice?.let { device ->
-            gattServer?.getService(uuid)?.getCharacteristic(outgoingUUID)?.let { characteristic ->
-                characteristic.value = msg.toByteArray()
-                gattServer?.notifyCharacteristicChanged(device, characteristic, false)
-            }
-        }
-
-        gattClient?.let { client ->
-            client.getService(uuid)?.getCharacteristic(incomingUUID)?.let { characteristic ->
-                characteristic.value = msg.toByteArray()
-                client.writeCharacteristic(characteristic)
-            }
+        try {
+            advertiser?.stopAdvertising(advertiseCallback)
+        } catch (e: Exception) {
+            Log.w("BLE", "stopAdvertising failed: ${e.message}")
         }
     }
 
-    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    private fun connectToServer(context: Context, uuid: UUID, onConnected: (String) -> Unit) {
-        val device = bluetoothAdapter?.bondedDevices?.firstOrNull { it.name == "YourServerName" } ?: return
+    // — CLIENT BLE SCANNING —
+    @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
+    private fun scanForServerAndConnect(targetUUID: UUID) {
+        if (scanner == null) {
+            runOnUiThread { messages.add("BLE scanner not available.") }
+            return
+        }
 
-        gattClient = device.connectGatt(context, false, object : BluetoothGattCallback() {
-            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                runOnUiThread {
-                    if (newState == BluetoothProfile.STATE_CONNECTED) {
-                        gatt.discoverServices()
-                        onConnected(device.name ?: "Unknown")
-                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                        logMessages.add("Connection Terminated")
-                        resetUIState()
-                    }
-                }
+        val filter = ScanFilter.Builder()
+            .setServiceUuid(ParcelUuid(targetUUID))
+            .build()
+
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+
+        scanner?.startScan(listOf(filter), settings, object : ScanCallback() {
+            @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+            override fun onScanResult(type: Int, result: ScanResult) {
+                try {
+                    scanner?.stopScan(this)
+                } catch (_: Exception) {}
+
+                val device = result.device
+                runOnUiThread { messages.add("Found server device: ${device.name ?: "Unknown"} — connecting…") }
+
+                connectGattClient(device, targetUUID)
             }
 
-            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                gatt.getService(uuid)?.getCharacteristic(outgoingUUID)?.let { outgoing ->
-                    gatt.setCharacteristicNotification(outgoing, true)
-                }
-            }
-
-            override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-                runOnUiThread {
-                    logMessages.add("Server sent: ${characteristic.value.toString(Charsets.UTF_8)}")
-                }
+            override fun onScanFailed(errorCode: Int) {
+                runOnUiThread { messages.add("Scan failed: $errorCode") }
             }
         })
     }
 
-    @RequiresPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
-    private fun resetUIState() {
-        stopServer()
-        logMessages.clear()
-        serviceUUID = null
-        connectedDevice = null
-        gattClient = null
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private fun connectGattClient(device: BluetoothDevice, uuid: UUID) {
+        try {
+            gattClient = device.connectGatt(this, false, object : BluetoothGattCallback() {
+
+                override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                    runOnUiThread {
+                        if (newState == BluetoothProfile.STATE_CONNECTED) {
+                            messages.add("Connected to server: ${device.name ?: "Unknown"}")
+                            vibrate()
+                            gatt.discoverServices()
+                        } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                            messages.add("Server disconnected")
+                        }
+                    }
+                }
+
+                @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                    val service = try { gatt.getService(uuid) } catch (e: Exception) { null }
+                    val outgoing = service?.getCharacteristic(outgoingUUID)
+
+                    if (outgoing != null) {
+                        gatt.setCharacteristicNotification(outgoing, true)
+                        runOnUiThread { messages.add("Subscribed to server messages") }
+                    } else {
+                        runOnUiThread { messages.add("Server service/characteristic not found") }
+                    }
+                }
+
+                override fun onCharacteristicChanged(gatt: BluetoothGatt, c: BluetoothGattCharacteristic) {
+                    val msg = c.value.toString(Charsets.UTF_8)
+                    runOnUiThread { messages.add("Server: $msg") }
+                }
+            })
+        } catch (e: Exception) {
+            runOnUiThread { messages.add("Failed to connect to GATT: ${e.message}") }
+            Log.e("BLE", "connectGattClient", e)
+        }
     }
 
-    @RequiresPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
-    private fun stopServer() {
+    // — SEND MESSAGE —
+    private fun sendMessage(msg: String) {
+
+        // SERVER -> CLIENT
+        connectedDevice?.let { dev ->
+            val out = try { gattServer?.getService(serviceUUID!!)?.getCharacteristic(outgoingUUID) } catch (e: Exception) { null }
+            out?.value = msg.toByteArray()
+            try {
+                if (out != null) gattServer?.notifyCharacteristicChanged(dev, out, false)
+            } catch (e: Exception) {
+                Log.w("BLE", "notify failed: ${e.message}")
+            }
+        }
+
+        // CLIENT -> SERVER
+        gattClient?.let { gatt ->
+            val service = try { gatt.getService(serviceUUID!!) } catch (e: Exception) { null }
+            val incoming = service?.getCharacteristic(incomingUUID)
+            if (incoming != null) {
+                incoming.value = msg.toByteArray()
+                try { gatt.writeCharacteristic(incoming) } catch (e: Exception) {
+                    runOnUiThread { messages.add("Write failed: ${e.message}") }
+                }
+            } else {
+                runOnUiThread { messages.add("Can't write: incoming characteristic not found.") }
+            }
+        }
+    }
+
+    // — CLEANUP —
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private fun stopAll() {
         stopAdvertising()
-        gattServer?.close()
+        try { gattServer?.close() } catch (_: Exception) {}
         gattServer = null
         disconnectClient()
+        runOnUiThread { messages.clear() }
+        serviceUUID = null
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     private fun disconnectClient() {
-        gattClient?.disconnect()
-        gattClient?.close()
+        try {
+            gattClient?.disconnect()
+            gattClient?.close()
+        } catch (_: Exception) {}
         gattClient = null
-        connectedDevice = null
     }
 
-    @RequiresPermission(Manifest.permission.VIBRATE)
-    private fun vibrateDevice() {
-        val vibratorManager = getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager?
-        val vibrator = vibratorManager?.defaultVibrator
-        vibrator?.vibrate(VibrationEffect.createOneShot(300, VibrationEffect.DEFAULT_AMPLITUDE))
+    // — VIBRATE (safe across SDKs) —
+    private fun vibrate() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator?.vibrate(
+                    VibrationEffect.createOneShot(300, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } else {
+                val v = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                @Suppress("DEPRECATION")
+                v?.vibrate(300)
+            }
+        } catch (e: Exception) {
+            Log.w("Vibrate", "vibrate failed: ${e.message}")
+        }
     }
 
-    enum class FSMState { Start, Connecting, Connected }
+    enum class FSM { Start, Connecting, Connected }
 }
