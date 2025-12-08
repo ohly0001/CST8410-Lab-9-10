@@ -11,8 +11,6 @@ import android.os.VibrationEffect
 import android.os.VibratorManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.annotation.OptIn
-import androidx.annotation.RequiresApi
 import androidx.annotation.RequiresPermission
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
@@ -66,7 +64,7 @@ class MainActivity : ComponentActivity() {
     fun LabApp() {
         val context = LocalContext.current
         var fsmState by remember { mutableStateOf(FSMState.Start) }
-        var buttonText by remember { mutableStateOf("Start Server") }
+        var serverButtonText by remember { mutableStateOf("Start Server") }
         var clientButtonText by remember { mutableStateOf("Start Client") }
         var qrUUID by remember { mutableStateOf("") }
         var inputMessage by remember { mutableStateOf("") }
@@ -75,30 +73,50 @@ class MainActivity : ComponentActivity() {
         Scaffold(
             bottomBar = {
                 BottomAppBar {
+                    // Server Button
                     Button(onClick = {
                         when (fsmState) {
                             FSMState.Start -> {
-                                if (buttonText == "Start Server") {
+                                if (serverButtonText == "Start Server") {
                                     startServer(context) { uuid ->
+                                        serviceUUID = uuid
                                         qrUUID = uuid.toString()
                                         logMessages.add("Server started: $uuid")
-                                        buttonText = "Stop Server"
+                                        serverButtonText = "Stop Server"
                                         clientButtonText = "Show QR"
                                         fsmState = FSMState.Connecting
                                     }
                                 }
                             }
-                            FSMState.Connected, FSMState.Connecting -> resetUIState()
+                            FSMState.Connected, FSMState.Connecting -> {
+                                resetUIState()
+                                serverButtonText = "Start Server"
+                                clientButtonText = "Start Client"
+                                fsmState = FSMState.Start
+                            }
                         }
-                    }) { Text(buttonText) }
+                    }) { Text(serverButtonText) }
 
                     Spacer(modifier = Modifier.width(16.dp))
 
+                    // Client Button
                     Button(onClick = {
                         when (fsmState) {
                             FSMState.Start -> showCamera = true
-                            FSMState.Connecting -> qrUUID = serviceUUID?.toString().orEmpty()
-                            FSMState.Connected -> resetUIState()
+                            FSMState.Connecting -> {
+                                if (clientButtonText == "Show QR") {
+                                    qrUUID = serviceUUID?.toString().orEmpty()
+                                } else {
+                                    showCamera = true
+                                }
+                            }
+                            FSMState.Connected -> {
+                                disconnectClient()
+                                resetUIState()
+                                serverButtonText = "Start Server"
+                                clientButtonText = "Start Client"
+                                fsmState = FSMState.Start
+                            }
                         }
                     }) { Text(clientButtonText) }
                 }
@@ -134,6 +152,7 @@ class MainActivity : ComponentActivity() {
                     Button(onClick = {
                         sendMessageToPeer(inputMessage)
                         logMessages.add("You sent: $inputMessage")
+                        inputMessage = ""
                     }) { Text("Send") }
                     Spacer(modifier = Modifier.height(16.dp))
                 }
@@ -152,6 +171,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @androidx.annotation.OptIn(ExperimentalGetImage::class)
     @OptIn(ExperimentalGetImage::class)
     @Composable
     fun CameraPreview(onUUIDDetected: (UUID) -> Unit) {
@@ -173,7 +193,7 @@ class MainActivity : ComponentActivity() {
                                     val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
                                     scanner.process(image)
                                         .addOnSuccessListener { barcodes ->
-                                            for (barcode in barcodes) {
+                                            barcodes.forEach { barcode ->
                                                 barcode.rawValue?.takeIf { it.isNotBlank() }?.let { text ->
                                                     try { onUUIDDetected(UUID.fromString(text)) } catch (_: Exception) {}
                                                 }
@@ -213,9 +233,19 @@ class MainActivity : ComponentActivity() {
 
         gattServer = bluetoothManager.openGattServer(context, object : BluetoothGattServerCallback() {
             override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-                if (newState == BluetoothProfile.STATE_CONNECTED) connectedDevice = device
-                else if (newState == BluetoothProfile.STATE_DISCONNECTED) runOnUiThread {
-                    logMessages.add("Connection terminated")
+                runOnUiThread {
+                    when (newState) {
+                        BluetoothProfile.STATE_CONNECTED -> {
+                            connectedDevice = device
+                            logMessages.add("Connected to ${device.name ?: "Unknown"} with UUID $uuid")
+                            stopAdvertising()
+                            vibrateDevice()
+                        }
+                        BluetoothProfile.STATE_DISCONNECTED -> {
+                            logMessages.add("Connection Terminated")
+                            resetUIState()
+                        }
+                    }
                 }
             }
 
@@ -231,7 +261,9 @@ class MainActivity : ComponentActivity() {
                 if (characteristic.uuid == incomingUUID) {
                     val msg = value.toString(Charsets.UTF_8)
                     runOnUiThread { logMessages.add("Client sent: $msg") }
+                    // Echo to outgoing characteristic
                     gattServer?.getService(uuid)?.getCharacteristic(outgoingUUID)?.let { outChar ->
+                        outChar.value = msg.toByteArray()
                         gattServer?.notifyCharacteristicChanged(device, outChar, false)
                     }
                 }
@@ -286,11 +318,15 @@ class MainActivity : ComponentActivity() {
         val device = bluetoothAdapter?.bondedDevices?.firstOrNull { it.name == "YourServerName" } ?: return
 
         gattClient = device.connectGatt(context, false, object : BluetoothGattCallback() {
-            @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    gatt.discoverServices()
-                    runOnUiThread { onConnected(device.name ?: "Unknown") }
+                runOnUiThread {
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        gatt.discoverServices()
+                        onConnected(device.name ?: "Unknown")
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        logMessages.add("Connection Terminated")
+                        resetUIState()
+                    }
                 }
             }
 
@@ -301,7 +337,9 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-                runOnUiThread { logMessages.add("Server sent: ${characteristic.value.toString(Charsets.UTF_8)}") }
+                runOnUiThread {
+                    logMessages.add("Server sent: ${characteristic.value.toString(Charsets.UTF_8)}")
+                }
             }
         })
     }
